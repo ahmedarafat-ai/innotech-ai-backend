@@ -11,13 +11,19 @@
 #   FAISS_INDEX_DIR  (optional, default ./faiss_index) - folder with index.faiss + index.pkl
 #   PREDICT_URL      (optional) - public URL of the Colab/ngrok X-ray server; if set,
 #                    /predict forwards the uploaded image there.
+#   APP_API_KEY      (optional) - if set, /chat and /predict require header X-API-Key
+#   RATE_LIMIT_PER_MIN (optional, default 30) - max /chat + /predict calls per client IP per minute
+#   MAX_UPLOAD_MB    (optional, default 10) - max X-ray upload size
+#   LLM_TIMEOUT_S    (optional, default 30) - Groq request timeout
 
 import os
 import re
+import time
 import uuid
+from collections import deque, defaultdict
 from typing import Optional, List
 
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from openai import OpenAI
@@ -37,6 +43,35 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "1500"))
 PREDICT_URL = os.getenv("PREDICT_URL", "").rstrip("/")
+APP_API_KEY = os.getenv("APP_API_KEY", "")
+RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "30"))
+MAX_UPLOAD_BYTES = int(float(os.getenv("MAX_UPLOAD_MB", "10")) * 1024 * 1024)
+LLM_TIMEOUT_S = float(os.getenv("LLM_TIMEOUT_S", "30"))
+
+# ---------------------------------------------------------------------------
+# Basic protection: optional API key + small in-memory rate limit per client IP
+# ---------------------------------------------------------------------------
+_hits = defaultdict(deque)
+
+
+def guard(request: Request):
+    """Call at the top of /chat and /predict. Keeps one client from using up the Groq quota."""
+    if APP_API_KEY and request.headers.get("x-api-key") != APP_API_KEY:
+        raise HTTPException(status_code=401, detail="Missing or invalid API key.")
+    if RATE_LIMIT_PER_MIN <= 0:
+        return
+    fwd = request.headers.get("x-forwarded-for", "")
+    ip = fwd.split(",")[0].strip() or (request.client.host if request.client else "unknown")
+    now = time.monotonic()
+    q = _hits[ip]
+    while q and now - q[0] > 60:
+        q.popleft()
+    if len(q) >= RATE_LIMIT_PER_MIN:
+        raise HTTPException(status_code=429, detail="Too many requests. Please wait a minute and try again.")
+    q.append(now)
+    if len(_hits) > 5000:  # drop idle clients so the table cannot grow forever
+        for k in [k for k, v in _hits.items() if not v or now - v[-1] > 60]:
+            _hits.pop(k, None)
 
 # ---------------------------------------------------------------------------
 # Optional lightweight RAG (ONNX embeddings, same MiniLM model as the index)
@@ -70,7 +105,12 @@ except Exception as e:
 
 llm_client = None
 if GROQ_API_KEY:
-    llm_client = OpenAI(api_key=GROQ_API_KEY, base_url="https://api.groq.com/openai/v1")
+    llm_client = OpenAI(
+        api_key=GROQ_API_KEY,
+        base_url="https://api.groq.com/openai/v1",
+        timeout=LLM_TIMEOUT_S,
+        max_retries=1,
+    )
 else:
     print("[startup] GROQ_API_KEY is not set; /chat will return 503.")
 
@@ -126,6 +166,31 @@ def strip_markdown(text: str) -> str:
     return t.strip()
 
 
+def build_sources(docs):
+    """Sources for the app. Keeps the old fields (uid, snippet) and adds title and url when the
+    index has them in its metadata. Duplicates (same url or uid) are dropped, max 3."""
+    out, seen = [], set()
+    for d in docs or []:
+        md = d.metadata or {}
+        url = str(md.get("url") or md.get("source_url") or md.get("link") or "").strip()
+        if url and not url.lower().startswith(("http://", "https://")):
+            url = ""
+        uid = md.get("uid", "N/A")
+        key = url or str(uid)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "uid": uid,
+            "title": str(md.get("title") or md.get("name") or "").strip() or None,
+            "url": url or None,
+            "snippet": d.page_content[:600],
+        })
+        if len(out) >= 3:
+            break
+    return out
+
+
 def generate_rag_answer(question: str):
     if llm_client is None:
         raise RuntimeError(
@@ -152,11 +217,11 @@ def generate_rag_answer(question: str):
     answer = strip_markdown((completion.choices[0].message.content or "").strip())
     if not answer:
         raise RuntimeError("The model returned an empty answer; try again or raise MAX_TOKENS.")
-    sources = [{"uid": d.metadata.get("uid", "N/A"), "snippet": d.page_content} for d in docs]
-    return answer, sources
+    return answer, build_sources(docs)
 
 
-chat_history_store = []
+# Only the last 50 messages are kept in memory (it used to grow without limit).
+chat_history_store = deque(maxlen=50)
 
 
 @app.get("/")
@@ -200,24 +265,36 @@ def api_login(data: LoginData):
 
 
 @app.post("/predict")
-def predict_xray(file: UploadFile = File(...)):
+def predict_xray(request: Request, file: UploadFile = File(...)):
+    guard(request)
     if not PREDICT_URL:
         raise HTTPException(
             status_code=503,
             detail="X-ray analysis is not hosted on this server. Set PREDICT_URL to the Colab/ngrok server.",
         )
     import httpx
+    data = file.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=f"Image is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
     try:
         r = httpx.post(
             f"{PREDICT_URL}/predict",
-            files={"file": (file.filename or "xray.png", file.file.read(), file.content_type or "image/png")},
+            files={"file": (file.filename or "xray.png", data, file.content_type or "image/png")},
             timeout=120,
         )
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"X-ray server unreachable: {type(e).__name__}: {e}")
+        print(f"[/predict] upstream unreachable: {type(e).__name__}: {e}")
+        raise HTTPException(status_code=502, detail="X-ray analysis service is unreachable. Try again later.")
     if r.status_code != 200:
-        raise HTTPException(status_code=r.status_code, detail=r.text[:500])
-    return r.json()
+        print(f"[/predict] upstream status {r.status_code}: {r.text[:200]!r}")
+        if r.status_code in (400, 422):  # the image itself was rejected by the model server
+            raise HTTPException(status_code=r.status_code, detail="The analysis server could not read this image.")
+        # 404 / 5xx from the tunnel (for example a dead ngrok page) = service offline; never pass its HTML on
+        raise HTTPException(status_code=503, detail="X-ray analysis service is offline. Try again later.")
+    try:
+        return r.json()
+    except ValueError:
+        raise HTTPException(status_code=502, detail="X-ray analysis service returned an invalid answer.")
 
 
 class ChatRequest(BaseModel):
@@ -235,7 +312,11 @@ def process_chat(data: ChatRequest):
         raise
     except Exception as e:
         print(f"[/chat] failed: {type(e).__name__}: {e}")
-        raise HTTPException(status_code=503, detail=f"Chat backend error: {type(e).__name__}: {e}")
+        if type(e).__name__ == "RateLimitError":
+            raise HTTPException(status_code=429, detail="The AI service is busy. Please try again in a minute.")
+        if type(e).__name__ in ("APITimeoutError", "APIConnectionError"):
+            raise HTTPException(status_code=504, detail="The AI service took too long to answer. Please try again.")
+        raise HTTPException(status_code=503, detail="The AI service had a problem. Please try again.")
 
     chat_history_store.append({"sender": "doctor", "message": user_query})
     chat_history_store.append({"sender": "ai", "message": answer})
@@ -250,16 +331,18 @@ def process_chat(data: ChatRequest):
 
 
 @app.post("/chat")
-def medical_chat(data: ChatRequest):
+def medical_chat(data: ChatRequest, request: Request):
+    guard(request)
     return process_chat(data)
 
 
 @app.post("/api/v1/ai/chat/messages")
-def mobile_medical_chat(data: ChatRequest):
+def mobile_medical_chat(data: ChatRequest, request: Request):
+    guard(request)
     return process_chat(data)
 
 
 # trigger railway build
 @app.get("/chat/history")
 def get_chat_history():
-    return {"status": "success", "history": chat_history_store}
+    return {"status": "success", "history": list(chat_history_store)}
